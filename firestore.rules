@@ -1,0 +1,400 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {userId} (matches request.auth.uid)
+    // Fields:
+    //   - uid: string (required)
+    //   - displayName: string (optional)
+    //   - email: string (required)
+    //   - photoURL: string (optional)
+    //   - bio: string (optional)
+    //   - contactInfo: map (optional)
+    //   - role: string (required, 'user' or 'admin')
+    //   - createdAt: timestamp (required)
+    //
+    // Collection: calibrations
+    // Document ID: auto-generated
+    // Fields:
+    //   - userId: string (required)
+    //   - typeId: string (required)
+    //   - answers: map (optional)
+    //   - timestamp: timestamp (required)
+    //
+    // Collection: oracle_analyses
+    // Document ID: auto-generated
+    // Fields:
+    //   - userId: string (required)
+    //   - timestamp: timestamp (required)
+    //   - input: map (required)
+    //   - result: map (required)
+    //
+    // Collection: feedback
+    // Document ID: auto-generated
+    // Fields:
+    //   - content: string (required)
+    //   - timestamp: timestamp (required)
+    //   - userId: string (optional)
+    //
+    // Collection: field_reports
+    // Document ID: auto-generated
+    // Fields:
+    //   - userId: string (required)
+    //   - author: string (required)
+    //   - type: string (required)
+    //   - scenario: string (required)
+    //   - action: string (required)
+    //   - result: string (required)
+    //   - timestamp: timestamp (required)
+    //   - likes: number (required)
+    //
+    // Collection: report_likes
+    // Document ID: {userId}_{reportId}
+    // Fields:
+    //   - userId: string (required)
+    //   - reportId: string (required)
+    //   - timestamp: timestamp (required)
+    //
+    // Collection: field_report_comments
+    // Document ID: auto-generated
+    // Fields:
+    //   - reportId: string (required)
+    //   - userId: string (required)
+    //   - author: string (required)
+    //   - content: string (required)
+    //   - timestamp: timestamp (required)
+    //
+    // Collection: favorites
+    // Document ID: {userId}_{contentType}_{contentId}
+    // Fields:
+    //   - userId: string (required)
+    //   - contentId: string (required)
+    //   - contentType: string (required, 'type', 'guide', 'calibration')
+    //   - category: string (required, 'Personality', 'Content', 'Assessment')
+    //   - title: string (required)
+    //   - timestamp: timestamp (required)
+    //
+    // Collection: user_stats
+    // Document ID: {userId}
+    // Fields:
+    //   - practice: map (optional)
+    //     - score: number
+    //     - streak: number
+    //     - total: number
+    //   - updatedAt: timestamp (required)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    
+    function isAuthenticated() {
+      return request.auth != null || request.resource.data.userId == 'guest-user' || resource.data.userId == 'guest-user';
+    }
+
+    function isOwner(userId) {
+      return (request.auth != null && request.auth.uid == userId) || userId == 'guest-user';
+    }
+
+    function isDocOwner() {
+      return (request.auth != null && request.auth.uid == resource.data.userId) || resource.data.userId == 'guest-user';
+    }
+
+    function isValidEmail(email) {
+      return email == null || (email is string && email.size() < 256 && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"));
+    }
+
+    function isValidUrl(url) {
+      return url is string && url.size() < 2048 && (url.matches("^https://.*") || url.matches("^http://.*") || url.matches("^data:image/.*"));
+    }
+
+    function isValidString(val, min, max) {
+      return val is string && val.size() >= min && val.size() <= max;
+    }
+
+    function isValidOptionalString(val, min, max) {
+      return val == null || (val is string && val.size() >= min && val.size() <= max);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function isAdmin() {
+      return request.auth != null &&
+        (
+          request.auth.token.email == "oraclemaster41@gmail.com" ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+        );
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      return hasOnlyAllowedFields(['uid', 'displayName', 'email', 'photoURL', 'role', 'createdAt', 'bio', 'contactInfo']) &&
+             (!('uid' in data) || data.uid == userId) &&
+             isValidOptionalString(data.displayName, 1, 100) &&
+             isValidEmail(data.email) &&
+             (!('photoURL' in data) || isValidUrl(data.photoURL)) &&
+             isValidOptionalString(data.bio, 0, 1000) &&
+             (!('contactInfo' in data) || data.contactInfo == null || (data.contactInfo is map && data.contactInfo.keys().hasOnly(['phone', 'instagram', 'twitter']))) &&
+             (!('role' in data) || data.role in ['user', 'admin']) &&
+             (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    function isValidCalibration(data) {
+      return hasOnlyAllowedFields(['userId', 'typeId', 'answers', 'timestamp']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidString(data.typeId, 3, 50) &&
+             data.answers is map && data.answers.size() <= 100 &&
+             data.timestamp is timestamp;
+    }
+
+    function isValidOracleAnalysis(data) {
+      return hasOnlyAllowedFields(['userId', 'timestamp', 'input', 'result', 'scenarioSummary', 'typeId']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             data.timestamp is timestamp &&
+             data.input is map && data.input.size() <= 50 &&
+             data.result is map && data.result.size() <= 50 &&
+             isValidOptionalString(data.scenarioSummary, 0, 1000) &&
+             isValidOptionalString(data.typeId, 0, 100);
+    }
+
+    function isValidFeedback(data) {
+      return hasOnlyAllowedFields(['userId', 'userName', 'email', 'type', 'message', 'createdAt', 'url', 'userAgent']) &&
+             isValidString(data.message, 1, 5000) &&
+             data.createdAt is timestamp &&
+             data.type is string && data.type in ['bug', 'feature', 'general', 'praise', 'suggestion', 'content', 'ui', 'performance'] &&
+             (!('userId' in data) || data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid) || data.userId == 'anonymous') &&
+             isValidOptionalString(data.userName, 1, 100) &&
+             isValidEmail(data.email) &&
+             isValidOptionalString(data.url, 1, 2048) &&
+             isValidOptionalString(data.userAgent, 1, 512);
+    }
+
+    function isValidFieldReport(data) {
+      return hasOnlyAllowedFields(['userId', 'author', 'type', 'scenario', 'action', 'result', 'timestamp', 'likes', 'commentCount']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidString(data.author, 1, 100) &&
+             isValidString(data.type, 1, 100) &&
+             isValidString(data.scenario, 1, 10000) &&
+             isValidString(data.action, 1, 10000) &&
+             isValidString(data.result, 1, 10000) &&
+             data.timestamp is timestamp &&
+             data.likes is number &&
+             (!('commentCount' in data) || data.commentCount is number);
+    }
+
+    function isValidReportLikeUpdate(reportId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes']) &&
+             math.abs(request.resource.data.likes - resource.data.likes) == 1 &&
+             (
+               (request.resource.data.likes > resource.data.likes &&
+                !exists(/databases/$(database)/documents/report_likes/$(request.auth.uid + '_' + reportId)) &&
+                getAfter(/databases/$(database)/documents/report_likes/$(request.auth.uid + '_' + reportId)) != null) ||
+               (request.resource.data.likes < resource.data.likes &&
+                exists(/databases/$(database)/documents/report_likes/$(request.auth.uid + '_' + reportId)) &&
+                getAfter(/databases/$(database)/documents/report_likes/$(request.auth.uid + '_' + reportId)) == null)
+             );
+    }
+
+    function isValidReportCommentCountUpdate(reportId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount']) &&
+             math.abs(request.resource.data.commentCount - resource.data.commentCount) == 1;
+    }
+
+    function isValidFieldReportComment(data) {
+      return hasOnlyAllowedFields(['reportId', 'userId', 'author', 'content', 'timestamp']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidString(data.reportId, 1, 100) &&
+             isValidString(data.author, 1, 100) &&
+             isValidString(data.content, 1, 2000) &&
+             data.timestamp is timestamp;
+    }
+
+    function isValidFavorite(data) {
+      return hasOnlyAllowedFields(['userId', 'contentId', 'contentType', 'category', 'title', 'timestamp']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidString(data.contentId, 1, 100) &&
+             data.contentType in ['type', 'guide', 'calibration'] &&
+             data.category in ['Personality', 'Content', 'Assessment'] &&
+             isValidString(data.title, 1, 200) &&
+             data.timestamp is timestamp;
+    }
+
+    function isValidDossier(data) {
+      return hasOnlyAllowedFields(['userId', 'name', 'typeId', 'phase', 'notes', 'lastInteraction', 'images', 'createdAt']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidString(data.name, 1, 100) &&
+             isValidString(data.typeId, 1, 50) &&
+             data.phase in ['Intrigue', 'Arousal', 'Comfort', 'Devotion'] &&
+             isValidOptionalString(data.notes, 0, 10000) &&
+             isValidOptionalString(data.lastInteraction, 0, 50) &&
+             (!('images' in data) || (data.images is list && data.images.size() <= 10)) &&
+             isValidString(data.createdAt, 1, 50);
+    }
+
+    function isValidTask(data) {
+      return hasOnlyAllowedFields(['userId', 'dossierId', 'text', 'priority', 'dueDate', 'category', 'completed', 'createdAt']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidOptionalString(data.dossierId, 0, 100) &&
+             isValidString(data.text, 1, 1000) &&
+             data.priority in ['low', 'medium', 'high'] &&
+             isValidOptionalString(data.dueDate, 0, 50) &&
+             (!('category' in data) || data.category in ['communication', 'physical', 'logistics', 'psychology']) &&
+             data.completed is bool &&
+             isValidString(data.createdAt, 1, 50);
+    }
+
+    function isValidWingmanSession(data) {
+      return hasOnlyAllowedFields(['userId', 'title', 'messages', 'updatedAt', 'createdAt']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidString(data.title, 1, 200) &&
+             data.messages is list && data.messages.size() <= 100 &&
+             data.updatedAt is timestamp &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidSimulationSession(data) {
+      return hasOnlyAllowedFields(['userId', 'typeId', 'messages', 'feedback', 'isActive', 'updatedAt', 'createdAt']) &&
+             (data.userId == 'guest-user' || (request.auth != null && data.userId == request.auth.uid)) &&
+             isValidString(data.typeId, 1, 100) &&
+             data.messages is list && data.messages.size() <= 100 &&
+             isValidOptionalString(data.feedback, 0, 10000) &&
+             data.isActive is bool &&
+             data.updatedAt is timestamp &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidUserStats(data) {
+      return hasOnlyAllowedFields(['practice', 'updatedAt', 'profilesViewed']) &&
+             (!('practice' in data) || (
+               data.practice is map &&
+               data.practice.keys().hasOnly(['score', 'streak', 'total']) &&
+               data.practice.score is number && data.practice.score >= 0 &&
+               data.practice.streak is number && data.practice.streak >= 0 &&
+               data.practice.total is number && data.practice.total >= 0
+             )) &&
+             (!('profilesViewed' in data) || (data.profilesViewed is number && data.profilesViewed >= 0)) &&
+             data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId} {
+      // PII Protection: Only owner or admin can read full user doc
+      allow get: if userId == 'guest-user' || isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      
+      allow create: if (userId == 'guest-user' || isOwner(userId)) && isValidUser(request.resource.data, userId) && (!('role' in request.resource.data) || request.resource.data.role == 'user' || isAdmin() || (request.auth != null && request.auth.token.email == "oraclemaster41@gmail.com"));
+      allow update: if (userId == 'guest-user' || isOwner(userId) || isAdmin() || (request.auth != null && request.auth.token.email == "oraclemaster41@gmail.com")) && 
+                    isValidUser(request.resource.data, userId) && 
+                    (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
+                    (
+                      (userId == 'guest-user' || isOwner(userId)) && (!('role' in request.resource.data) || !('role' in resource.data) || request.resource.data.role == resource.data.role) || 
+                      isAdmin() || 
+                      (request.auth != null && request.auth.token.email == "oraclemaster41@gmail.com")
+                    );
+    }
+
+    match /calibrations/{calibrationId} {
+      allow read: if resource.data.userId == 'guest-user' || isDocOwner();
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidCalibration(request.resource.data);
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner();
+    }
+
+    match /oracle_analyses/{analysisId} {
+      allow read: if resource.data.userId == 'guest-user' || isDocOwner();
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidOracleAnalysis(request.resource.data);
+      allow update: if (resource.data.userId == 'guest-user' || isDocOwner()) && isValidOracleAnalysis(request.resource.data) && request.resource.data.timestamp == resource.data.timestamp;
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner();
+    }
+
+    match /feedback/{feedbackId} {
+      allow create: if isValidFeedback(request.resource.data);
+      allow get, list, delete: if isAdmin();
+    }
+
+    match /field_reports/{reportId} {
+      allow read: if true;
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidFieldReport(request.resource.data) && request.resource.data.likes == 0 && (!('commentCount' in request.resource.data) || request.resource.data.commentCount == 0);
+      allow update: if (resource.data.userId == 'guest-user' || isAuthenticated()) && (
+        // Owner updating content
+        ((resource.data.userId == 'guest-user' || isDocOwner()) && isValidFieldReport(request.resource.data) && 
+         request.resource.data.likes == resource.data.likes && 
+         (!('commentCount' in resource.data) || request.resource.data.commentCount == resource.data.commentCount) &&
+         request.resource.data.timestamp == resource.data.timestamp) ||
+        // Anyone updating likes (must be atomic increment/decrement and consistent with report_likes)
+        isValidReportLikeUpdate(reportId) ||
+        // Anyone updating commentCount
+        isValidReportCommentCountUpdate(reportId)
+      );
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner() || isAdmin();
+    }
+
+    match /report_likes/{likeId} {
+      allow read: if true;
+      allow create: if (request.resource.data.userId == 'guest-user' || (isAuthenticated() && request.auth.uid == request.resource.data.userId)) && 
+                    likeId == request.resource.data.userId + "_" + request.resource.data.reportId;
+      allow delete: if resource.data.userId == 'guest-user' || (isAuthenticated() && request.auth.uid == resource.data.userId);
+    }
+
+    match /field_report_comments/{commentId} {
+      allow read: if true;
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidFieldReportComment(request.resource.data);
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner() || isAdmin();
+    }
+
+    match /favorites/{favoriteId} {
+      allow read: if resource.data.userId == 'guest-user' || isDocOwner();
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidFavorite(request.resource.data);
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner();
+    }
+    match /dossiers/{dossierId} {
+      allow read: if resource.data.userId == 'guest-user' || isDocOwner();
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidDossier(request.resource.data);
+      allow update: if (resource.data.userId == 'guest-user' || isDocOwner()) && isValidDossier(request.resource.data) && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner();
+    }
+
+    match /tasks/{taskId} {
+      allow read: if resource.data.userId == 'guest-user' || isDocOwner();
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidTask(request.resource.data);
+      allow update: if (resource.data.userId == 'guest-user' || isDocOwner()) && isValidTask(request.resource.data) && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner();
+    }
+
+    match /wingman_sessions/{sessionId} {
+      allow read: if resource.data.userId == 'guest-user' || isDocOwner();
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidWingmanSession(request.resource.data);
+      allow update: if (resource.data.userId == 'guest-user' || isDocOwner()) && isValidWingmanSession(request.resource.data) && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner();
+    }
+
+    match /simulation_sessions/{sessionId} {
+      allow read: if resource.data.userId == 'guest-user' || isDocOwner();
+      allow create: if (request.resource.data.userId == 'guest-user' || isAuthenticated()) && isValidSimulationSession(request.resource.data);
+      allow update: if (resource.data.userId == 'guest-user' || isDocOwner()) && isValidSimulationSession(request.resource.data) && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if resource.data.userId == 'guest-user' || isDocOwner();
+    }
+
+    match /user_stats/{userId} {
+      allow read: if userId == 'guest-user' || isOwner(userId);
+      allow write: if (userId == 'guest-user' || isOwner(userId)) && isValidUserStats(request.resource.data);
+    }
+  }
+}
